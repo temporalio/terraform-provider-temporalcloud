@@ -200,6 +200,7 @@ func (p *TerraformCloudProvider) DataSources(ctx context.Context) []func() datas
 		NewNexusEndpointsDataSource,
 		NewConnectivityRuleDataSource,
 		NewAccountAuditLogSinkDataSource,
+		NewProjectDataSource,
 	}
 }
 
