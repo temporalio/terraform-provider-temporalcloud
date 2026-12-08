@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 env:
-  TERRAFORM_VERSION: "1.7.*"
+  TERRAFORM_VERSION: "1.7.5"
 
 jobs:
   # Ensure project builds before running testing matrix
