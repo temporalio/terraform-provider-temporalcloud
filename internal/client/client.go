@@ -29,6 +29,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-log/tflog"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	cloudservicev1 "go.temporal.io/cloud-sdk/api/cloudservice/v1"
 	operationv1 "go.temporal.io/cloud-sdk/api/operation/v1"
@@ -61,24 +63,88 @@ func NewConnectionWithAPIKey(addrStr string, allowInsecure bool, apiKey string, 
 	return &Client{cClient}, nil
 }
 
+const (
+	// defaultOperationPollInterval is how often a pending operation is polled.
+	defaultOperationPollInterval = 1 * time.Second
+	// defaultPropagationRetryInterval is the pause after a PermissionDenied or NotFound
+	// status read while a create/delete permission change propagates.
+	defaultPropagationRetryInterval = 2 * time.Second
+	// defaultPropagationMaxRetries keeps the wait short (about 15 seconds including
+	// polling) instead of waiting three minutes for a permission that may genuinely
+	// be missing. A persistent PermissionDenied after the window is reported as such.
+	defaultPropagationMaxRetries = 5
+)
+
+// awaitAsyncOperationConfig controls polling of an async operation and the retry
+// window for a status read that is still denied while permissions propagate.
+type awaitAsyncOperationConfig struct {
+	PollInterval             time.Duration
+	PropagationRetryInterval time.Duration
+	PropagationMaxRetries    int
+}
+
+// defaultAwaitAsyncOperationConfig returns the production polling configuration.
+func defaultAwaitAsyncOperationConfig() awaitAsyncOperationConfig {
+	return awaitAsyncOperationConfig{
+		PollInterval:             defaultOperationPollInterval,
+		PropagationRetryInterval: defaultPropagationRetryInterval,
+		PropagationMaxRetries:    defaultPropagationMaxRetries,
+	}
+}
+
 func AwaitAsyncOperation(ctx context.Context, cloudclient *Client, op *operationv1.AsyncOperation) error {
 	if op == nil {
 		return fmt.Errorf("failed to await response: nil operation")
 	}
+	return awaitAsyncOperationWithConfig(ctx, func(ctx context.Context, req *cloudservicev1.GetAsyncOperationRequest) (*cloudservicev1.GetAsyncOperationResponse, error) {
+		return cloudclient.CloudService().GetAsyncOperation(ctx, req)
+	}, op, defaultAwaitAsyncOperationConfig())
+}
 
+func awaitAsyncOperationWithConfig(
+	ctx context.Context,
+	getOperation func(context.Context, *cloudservicev1.GetAsyncOperationRequest) (*cloudservicev1.GetAsyncOperationResponse, error),
+	op *operationv1.AsyncOperation,
+	config awaitAsyncOperationConfig,
+) error {
 	ctx = tflog.SetField(ctx, "operation_id", op.Id)
-	ticker := time.NewTicker(1 * time.Second)
+	ticker := time.NewTicker(config.PollInterval)
 	defer ticker.Stop()
+	propagationRetries := 0
 	for {
 		select {
 		case <-ticker.C:
-			status, err := cloudclient.CloudService().GetAsyncOperation(ctx, &cloudservicev1.GetAsyncOperationRequest{
+			statusResp, err := getOperation(ctx, &cloudservicev1.GetAsyncOperationRequest{
 				AsyncOperationId: op.Id,
 			})
 			if err != nil {
+				code := status.Code(err)
+				if code == codes.PermissionDenied || code == codes.NotFound {
+					if propagationRetries < config.PropagationMaxRetries {
+						propagationRetries++
+						tflog.Debug(ctx, "operation status not readable yet, retrying", map[string]any{
+							"attempt":  propagationRetries,
+							"retry_in": config.PropagationRetryInterval.String(),
+							"code":     code.String(),
+						})
+						select {
+						case <-time.After(config.PropagationRetryInterval):
+							continue
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+					return fmt.Errorf(
+						"failed to query async operation status after %d attempts over %s: the permission change may still be propagating, or the service account is not authorized for this operation: %w",
+						propagationRetries+1,
+						config.PropagationRetryInterval*time.Duration(config.PropagationMaxRetries),
+						err,
+					)
+				}
 				return fmt.Errorf("failed to query async operation status: %w", err)
 			}
-			newOp := status.GetAsyncOperation()
+			propagationRetries = 0
+			newOp := statusResp.GetAsyncOperation()
 			tflog.Debug(ctx, "responded with state", map[string]any{
 				"state": newOp.GetState(),
 			})
